@@ -499,7 +499,7 @@ function defaultState() {
     raw: [],            // lignes de l'export Bitpanda
     assets: {},         // cache des identifiants récupérés auprès des sites (CoinGecko / CryptoCompare / MarketStack), par ticker Bitpanda
     over: {}, prices: {}, divs: [], manual: [], sims: [], spot: {}, spotTs: '', stakeRates: {},
-    keys: { coindesk: '', marketstack: '', unirate: '' },
+    keys: { coindesk: '', marketstack: '', unirate: '', twelvedata: '' },
     pfu: 0.3, target: 0.3, simPfu: 0.3, simTarget: 0.1, simFee: null, f2086: null
   };
 }
@@ -512,7 +512,7 @@ function normalizeState(src) {
   Object.keys(d).forEach(k => { if (o[k] !== undefined && o[k] !== null) d[k] = o[k]; });
   ['raw', 'divs', 'manual', 'sims'].forEach(k => { d[k] = _asList(d[k]); });
   ['over', 'prices', 'spot', 'stakeRates', 'assets'].forEach(k => { d[k] = _asMap(d[k]); });
-  d.keys = Object.assign({ coindesk: '', marketstack: '', unirate: '' }, (d.keys && typeof d.keys === 'object') ? d.keys : {});
+  d.keys = Object.assign({ coindesk: '', marketstack: '', unirate: '', twelvedata: '' }, (d.keys && typeof d.keys === 'object') ? d.keys : {});
   ['pfu', 'target', 'simPfu', 'simTarget'].forEach(k => { if (typeof d[k] !== 'number' || !isFinite(d[k])) d[k] = defaultState()[k]; });
   /* Migration des anciennes données : l'ancienne « table de correspondance » (o.map) est convertie en cache S.assets (noms, natures et
      identifiants conservés) et les supports marqués « récompense » deviennent des classements ligne par ligne (S.over). Aucune perte. */
@@ -807,7 +807,7 @@ function resetUI() {
 async function exportBackup() {
   const withKeys = confirm("Inclure vos clés API dans la sauvegarde ?\n\nOK = oui\nAnnuler = non (recommandé si vous partagez le fichier)");
   const data = JSON.parse(JSON.stringify(S));
-  if (!withKeys) data.keys = { coindesk: '', marketstack: '', unirate: '' };
+  if (!withKeys) data.keys = { coindesk: '', marketstack: '', unirate: '', twelvedata: '' };
   const pack = { app: 'suivi-invest', version: STATE_VERSION, exportedAt: new Date().toISOString(), data };
   await saveBackupFile('suivi-invest-sauvegarde-' + new Date().toISOString().slice(0, 10) + '.json', JSON.stringify(pack));
 }
@@ -1178,25 +1178,116 @@ function simParts(type, total, price, rate) {
   return { parts, feeEur: parts * price * rate, net: total };
 }
 
-/* Prix actuel (€) d'un support : CryptoCompare -> CoinGecko pour les cryptos ; MarketStack (+ UniRate) pour les actions. */
+/* ===== ACTIONS : Twelve Data (source principale) puis MarketStack (complément) ===== */
+const TD_CFG = { perMin: 8, spacing: 60000 };   // offre gratuite Twelve Data : 8 requêtes / minute (800 / jour)
+const TD_STAMPS = [];
+/* Attend si nécessaire pour ne jamais dépasser 8 requêtes sur 60 s glissantes (évite l'erreur 429 de Twelve Data). */
+async function tdThrottle() {
+  for (;;) {
+    const now = Date.now();
+    while (TD_STAMPS.length && now - TD_STAMPS[0] >= TD_CFG.spacing) TD_STAMPS.shift();
+    if (TD_STAMPS.length < TD_CFG.perMin) { TD_STAMPS.push(now); return; }
+    const wait = TD_CFG.spacing - (now - TD_STAMPS[0]) + 50;
+    log('Twelve Data : limite de 8 requêtes/minute, attente de ' + Math.ceil(wait / 1000) + ' s…');
+    await sleep(wait);
+  }
+}
+/* Symbole MarketStack -> paramètres Twelve Data. « AAPL » -> {symbol}; « AIR.XPAR » (code MIC) ou « AIR.PA » (suffixe Yahoo) -> {symbol, mic_code}. */
+const TD_SUFFIX = { PA: 'XPAR', DE: 'XETR', MI: 'XMIL', AS: 'XAMS', L: 'XLON', BR: 'XBRU', MC: 'XMAD', SW: 'XSWX', LS: 'XLIS', HE: 'XHEL', ST: 'XSTO', CO: 'XCSE', VI: 'XWBO', IR: 'XDUB' };
+function tdParams(m) {
+  const raw = String(m.ms || m.bp || '').trim(); if (!raw) return null;
+  const k = raw.lastIndexOf('.');
+  if (k > 0) {
+    const base = raw.slice(0, k), suf = raw.slice(k + 1).toUpperCase();
+    if (/^X[A-Z]{3}$/.test(suf)) return { symbol: base, mic_code: suf };
+    if (TD_SUFFIX[suf]) return { symbol: base, mic_code: TD_SUFFIX[suf] };
+  }
+  return { symbol: raw };
+}
+function tdQuery(path, params) {
+  const q = Object.keys(params).map(k => k + '=' + encodeURIComponent(params[k])).join('&');
+  return 'https://api.twelvedata.com/' + path + '?' + q + '&apikey=' + encodeURIComponent(S.keys.twelvedata);
+}
+/* Appel Twelve Data : les erreurs sont renvoyées avec un HTTP 200 et {status:'error', code, message} ; la clé n'apparaît jamais dans les messages. */
+async function tdGet(path, params) {
+  await tdThrottle();
+  const j = await getJSON(tdQuery(path, params));
+  if (j && j.status === 'error') throw new Error('Twelve Data : ' + (j.message || ('erreur ' + j.code)).toString().slice(0, 140));
+  return j;
+}
+/* Conversion d'un cours dans la devise de cotation vers l'euro. */
+async function toEur(v, currency, day) {
+  const c = String(currency || '').toUpperCase();
+  if (c === 'EUR') return v;
+  if (c === 'USD') return v * await fxUsdEur(day);
+  throw new Error('devise ' + (c || 'inconnue') + ' non prise en charge');
+}
+/* Cours actuel (€) d'une action : Twelve Data puis, en cas d'échec ou d'absence de clé, MarketStack. */
+async function stockSpot(m) {
+  const errs = [];
+  if (S.keys.twelvedata) {
+    const tp = tdParams(m);
+    if (tp) {
+      try {
+        const j = await tdGet('quote', tp);
+        const c = parseFloat(j && (j.close != null ? j.close : j.price));
+        if (!(c > 0)) throw new Error('pas de cours');
+        return await toEur(c, j.currency, new Date().toISOString().slice(0, 10));
+      } catch (e) { errs.push('Twelve Data : ' + e.message.replace(/^Twelve Data : /, '')); log(m.name + ' — ' + errs[errs.length - 1] + (S.keys.marketstack ? ' → repli sur MarketStack' : '')); }
+    }
+  }
+  if (S.keys.marketstack && m.ms) {
+    try {
+      const j = await getJSON(`https://api.marketstack.com/v1/eod/latest?access_key=${encodeURIComponent(S.keys.marketstack)}&symbols=${encodeURIComponent(m.ms)}`);
+      const c = j.data && j.data[0] && j.data[0].close; if (!(c > 0)) throw new Error('pas de cours');
+      return c * (/\.PA$/i.test(m.ms) ? 1 : await fxUsdEur(new Date().toISOString().slice(0, 10)));
+    } catch (e) { errs.push('MarketStack : ' + e.message); }
+  }
+  throw new Error(errs.length ? errs.join(' ; ') : 'clé Twelve Data ou MarketStack manquante (onglet Données & API)');
+}
+/* Cours de clôture (€) d'une action à une date donnée : Twelve Data (7 jours de recul max) puis MarketStack. */
+async function stockHist(m, day) {
+  const errs = [];
+  if (S.keys.twelvedata) {
+    const tp = tdParams(m);
+    if (tp) {
+      try {
+        const d0 = new Date(day + 'T12:00:00Z'), from = new Date(d0.getTime() - 7 * 86400000).toISOString().slice(0, 10);
+        const j = await tdGet('time_series', Object.assign({}, tp, { interval: '1day', start_date: from, end_date: day, outputsize: 1 }));
+        const v = j && j.values && j.values[0], c = v ? parseFloat(v.close) : NaN;
+        if (!(c > 0)) throw new Error('pas de cours');
+        return await toEur(c, j.meta && j.meta.currency, String(v.datetime).slice(0, 10));
+      } catch (e) { errs.push('Twelve Data : ' + e.message.replace(/^Twelve Data : /, '')); log('   ' + errs[errs.length - 1] + (S.keys.marketstack ? ' → repli sur MarketStack' : '')); }
+    }
+  }
+  if (S.keys.marketstack && m.ms) {
+    try {
+      let d = new Date(day + 'T12:00:00Z'), close = null, used = day;
+      for (let k = 0; k < 7 && !close; k++) {
+        used = d.toISOString().slice(0, 10);
+        const j = await getJSON(`https://api.marketstack.com/v1/eod?access_key=${encodeURIComponent(S.keys.marketstack)}&symbols=${encodeURIComponent(m.ms)}&date_from=${used}&date_to=${used}`);
+        if (j.data && j.data.length) close = j.data[0].close; else d = new Date(d.getTime() - 86400000);
+      }
+      if (!close) throw new Error('pas de cours');
+      return close * (/\.PA$/i.test(m.ms) ? 1 : await fxUsdEur(used));
+    } catch (e) { errs.push('MarketStack : ' + e.message); }
+  }
+  throw new Error(errs.length ? errs.join(' ; ') : 'clé Twelve Data ou MarketStack manquante');
+}
+/* Prix actuel (€) d'un support : CoinGecko -> CryptoCompare pour les cryptos ; Twelve Data -> MarketStack (+ UniRate) pour les actions. */
 async function simSpotPrice(name) {
   await ensureSupports([name]);                         // identifiants récupérés auprès des sites si le support n'a jamais été résolu
   const m = assetInfo(name);
-  if (m.type === 'Stock') {
-    if (!S.keys.marketstack || !m.ms) throw new Error('clé MarketStack ou symbole manquant');
-    const j = await getJSON(`https://api.marketstack.com/v1/eod/latest?access_key=${encodeURIComponent(S.keys.marketstack)}&symbols=${encodeURIComponent(m.ms)}`);
-    const c = j.data && j.data[0] && j.data[0].close; if (!(c > 0)) throw new Error('pas de cours');
-    return c * (/\.PA$/i.test(m.ms) ? 1 : await fxUsdEur(new Date().toISOString().slice(0, 10)));
+  if (m.type === 'Stock') return await stockSpot(m);
+  if (m.cg) {
+    try {
+      const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(m.cg)}&vs_currencies=eur`);
+      const v = j[m.cg] && j[m.cg].eur; if (v > 0) return v;
+    } catch (e) { /* repli sur CryptoCompare */ }
   }
   if (m.cc) {
-    try {
-      const j = await getJSON(`https://min-api.cryptocompare.com/data/price?fsym=${encodeURIComponent(m.cc)}&tsyms=EUR` + (S.keys.coindesk ? '&api_key=' + encodeURIComponent(S.keys.coindesk) : ''));
-      if (j.EUR > 0) return j.EUR;
-    } catch (e) { /* repli sur CoinGecko */ }
-  }
-  if (m.cg) {
-    const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(m.cg)}&vs_currencies=eur`);
-    const v = j[m.cg] && j[m.cg].eur; if (v > 0) return v;
+    const j = await getJSON(`https://min-api.cryptocompare.com/data/price?fsym=${encodeURIComponent(m.cc)}&tsyms=EUR` + (S.keys.coindesk ? '&api_key=' + encodeURIComponent(S.keys.coindesk) : ''));
+    if (j.EUR > 0) return j.EUR;
   }
   throw new Error('aucune source de prix');
 }
@@ -1259,7 +1350,7 @@ function vSim() {
   <span class="muted">Capital investi après simulation : <b>${eur(capital)}</b></span></div>
   <div class="tw"><table class="t dense"><thead><tr><th>Support</th><th>Date</th><th>Transaction</th><th>Prix part actuel (€)</th><th>Montant (€)<br><small>achat : payé · vente : net reçu</small></th><th>Frais (€)</th><th>Net de frais (€)</th><th>Nb parts</th><th>Total part</th><th>Part + staking</th><th>Valeur portfolio</th><th>Prix moyen</th><th>Écart vs prix moyen actuel</th><th>Swap : prix cible</th><th>Swap : plus-value</th><th>Vente : prix cible</th><th>Vente : plus-value nette</th><th>Portfolio cible</th><th></th></tr></thead>
   <tbody>${rows || '<tr><td colspan="19" class="muted">Aucune simulation — ajoutez une ligne.</td></tr>'}</tbody></table></div>
-  <p class="note">Le prix actuel est récupéré automatiquement à l'ajout d'une ligne et au changement de support (CryptoCompare, puis CoinGecko ; MarketStack pour les actions) ; vous pouvez le saisir à la main. Hypothèse de frais : taux unique ${pct(rate)} prélevé dans le montant payé à l'achat (parts = montant ÷ (1 + taux) ÷ prix) et sur le produit de la vente (parts = montant net ÷ ((1 − taux) × prix)). Les frais font partie du coût d'acquisition, comme chez Bitpanda. Les simulations ne modifient aucune donnée réelle.</p>`;
+  <p class="note">Le prix actuel est récupéré automatiquement à l'ajout d'une ligne et au changement de support (CoinGecko, puis CryptoCompare en secours pour les cryptos ; Twelve Data, puis MarketStack pour les actions) ; vous pouvez le saisir à la main. Hypothèse de frais : taux unique ${pct(rate)} prélevé dans le montant payé à l'achat (parts = montant ÷ (1 + taux) ÷ prix) et sur le produit de la vente (parts = montant net ÷ ((1 − taux) × prix)). Les frais font partie du coût d'acquisition, comme chez Bitpanda. Les simulations ne modifient aucune donnée réelle.</p>`;
 }
 
 function vSimStake() {
@@ -1405,7 +1496,10 @@ async function resolveSupport(info, ctx) {
     if (coin && out.cc && String(coin.symbol).toUpperCase() !== String(out.cc).toUpperCase()) res.notes.push('Attention : symbole CoinGecko (' + coin.symbol.toUpperCase() + ') différent du symbole CryptoCompare (' + out.cc + ').');
   } else if (info.type === 'Stock') {
     if (!out.ms) {
-      if (!S.keys.marketstack) { res.errors++; res.notes.push('MarketStack : clé API manquante (onglet Données & API).'); }
+      if (!S.keys.marketstack) {
+          if (S.keys.twelvedata) { out.ms = tick; res.filled.push('ms'); res.notes.push('Twelve Data est la source principale : ticker Bitpanda utilisé tel quel (MarketStack non configuré).'); }
+          else { res.errors++; res.notes.push('Clé API manquante : Twelve Data ou MarketStack (onglet Données & API).'); }
+        }
       else {
         try {
           const j = await autoCall(ctx, 'ms', 'https://api.marketstack.com/v1/tickers?access_key=' + encodeURIComponent(S.keys.marketstack) + '&search=' + encodeURIComponent(tick) + '&limit=10');
@@ -1545,7 +1639,8 @@ function vData() {
   </div>
   <div class="card"><h3>2. Clés API (synchronisées avec votre compte Firebase)</h3>
     <label>CryptoCompare / CoinDesk <input type="password" data-key="coindesk" value="${esc(S.keys.coindesk)}"></label>
-    <label>MarketStack <input type="password" data-key="marketstack" value="${esc(S.keys.marketstack)}"></label>
+    <label>Twelve Data (actions — source principale) <input type="password" data-key="twelvedata" value="${esc(S.keys.twelvedata)}"></label>
+    <label>MarketStack (actions — complément) <input type="password" data-key="marketstack" value="${esc(S.keys.marketstack)}"></label>
     <label>UniRate (USD→EUR) <input type="password" data-key="unirate" value="${esc(S.keys.unirate)}"></label>
     <p class="muted">Les clés ne sont jamais écrites dans le fichier HTML. CoinGecko est utilisé sans clé.</p>
   </div>
@@ -1579,18 +1674,7 @@ async function fxUsdEur(day) {
 }
 async function histPrice(m, ts) {
   const day = ts.slice(0, 10);
-  if (m.type === 'Stock') {
-    if (!S.keys.marketstack || !m.ms) throw new Error('clé MarketStack / symbole manquant');
-    let d = new Date(day + 'T12:00:00Z'), close = null, used = day;
-    for (let k = 0; k < 7 && !close; k++) {
-      used = d.toISOString().slice(0, 10);
-      const j = await getJSON(`https://api.marketstack.com/v1/eod?access_key=${encodeURIComponent(S.keys.marketstack)}&symbols=${encodeURIComponent(m.ms)}&date_from=${used}&date_to=${used}`);
-      if (j.data && j.data.length) close = j.data[0].close; else d = new Date(d.getTime() - 86400000);
-    }
-    if (!close) throw new Error('pas de cours');
-    const eurq = /\.PA$/i.test(m.ms);
-    return close * (eurq ? 1 : await fxUsdEur(used));
-  }
+  if (m.type === 'Stock') return await stockHist(m, day);
   if (m.cc) {
     try {
       const j = await getJSON(`https://min-api.cryptocompare.com/data/v2/histohour?fsym=${encodeURIComponent(m.cc)}&tsym=EUR&limit=1&toTs=${unixOf(ts)}` + (S.keys.coindesk ? '&api_key=' + encodeURIComponent(S.keys.coindesk) : ''));
@@ -1616,7 +1700,7 @@ async function fetchMissingHistory() {
     const m = assetInfo(x.asset);
     try { const p = await histPrice(m, x.ts); S.prices[x.asset + '|' + x.ts] = p; ok++; log(`✓ ${x.asset} ${dfmt(x.ts)} : ${p}`); save(); }
     catch (e) { log(`✗ ${x.asset} ${dfmt(x.ts)} : ${e.message}`); }
-    await sleep(m.cc ? 150 : 1300);
+    await sleep(m.cc ? 150 : (m.type === 'Stock' && S.keys.twelvedata ? 0 : 1300));
   }
   log(`Terminé : ${ok}/${todo.length} prix récupérés.`); toast(`${ok}/${todo.length} prix récupérés`); render();
 }
@@ -1625,26 +1709,23 @@ async function fetchSpot() {
   await ensureSupports(rows.map(p => p.name));
   const byName = {}; rows.forEach(p => byName[p.name] = assetInfo(p.name));
   const spot = {}; log('Prix actuels…'); toast('Récupération des prix…');
-  const cc = rows.filter(p => byName[p.name] && byName[p.name].type === 'Crypto' && byName[p.name].cc);
-  try {
-    if (cc.length) {
-      const j = await getJSON(`https://min-api.cryptocompare.com/data/pricemulti?fsyms=${cc.map(p => byName[p.name].cc).join(',')}&tsyms=EUR` + (S.keys.coindesk ? '&api_key=' + encodeURIComponent(S.keys.coindesk) : ''));
-      cc.forEach(p => { const v = j[byName[p.name].cc]; if (v && v.EUR) spot[p.name] = v.EUR; });
-    }
-  } catch (e) { log('CryptoCompare : ' + e.message); }
-  const cg = rows.filter(p => spot[p.name] == null && byName[p.name] && byName[p.name].cg && byName[p.name].type === 'Crypto');
+  const cg = rows.filter(p => byName[p.name] && byName[p.name].type === 'Crypto' && byName[p.name].cg);
   if (cg.length) {
     try {
       const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${cg.map(p => encodeURIComponent(byName[p.name].cg)).join(',')}&vs_currencies=eur`);
       cg.forEach(p => { const v = j[byName[p.name].cg]; if (v && v.eur) spot[p.name] = v.eur; });
     } catch (e) { log('CoinGecko : ' + e.message); }
   }
+  const cc = rows.filter(p => spot[p.name] == null && byName[p.name] && byName[p.name].type === 'Crypto' && byName[p.name].cc);
+  try {
+    if (cc.length) {
+      const j = await getJSON(`https://min-api.cryptocompare.com/data/pricemulti?fsyms=${cc.map(p => byName[p.name].cc).join(',')}&tsyms=EUR` + (S.keys.coindesk ? '&api_key=' + encodeURIComponent(S.keys.coindesk) : ''));
+      cc.forEach(p => { const v = j[byName[p.name].cc]; if (v && v.EUR) spot[p.name] = v.EUR; });
+    }
+  } catch (e) { log('CryptoCompare (secours) : ' + e.message); }
   for (const p of rows.filter(p => byName[p.name] && byName[p.name].type === 'Stock')) {
-    const m = byName[p.name]; if (!S.keys.marketstack || !m.ms) continue;
-    try {
-      const j = await getJSON(`https://api.marketstack.com/v1/eod/latest?access_key=${encodeURIComponent(S.keys.marketstack)}&symbols=${encodeURIComponent(m.ms)}`);
-      const c = j.data && j.data[0] && j.data[0].close; if (c) spot[p.name] = c * (/\.PA$/i.test(m.ms) ? 1 : await fxUsdEur(new Date().toISOString().slice(0, 10)));
-    } catch (e) { log(`${p.name} : ${e.message}`); }
+    try { spot[p.name] = await stockSpot(byName[p.name]); }
+    catch (e) { log(`${p.name} : ${e.message}`); }
   }
   const n = Object.keys(spot).length; log(`${n}/${rows.length} prix actuels récupérés.`);
   if (n) { S.spot = spot; S.spotTs = new Date().toLocaleString('fr-FR'); save(); }
